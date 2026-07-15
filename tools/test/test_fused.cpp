@@ -21,8 +21,12 @@
   #include "json.hpp"
 
   #include "NAM/dsp.h"
+  #include "NAM/wavenet/engine_prefer.h"
   #include "NAM/wavenet/fused.h"
   #include "NAM/wavenet/model.h"
+  #if defined(NAM_ENABLE_SME2)
+    #include "NAM/wavenet/fused_sme2.h"
+  #endif
 
   #include "allocation_tracking.h"
 
@@ -393,6 +397,32 @@ void test_process_is_realtime_safe()
         dsp->process(const_cast<NAM_SAMPLE**>(in_arr), out_arr, block);
     },
     nullptr, /*expected_allocations=*/0, /*expected_deallocations=*/0, "FusedWaveNet::process realtime safety");
+}
+
+/// FusedSme2 prefer: channel-major SME2 when FEAT_SME2 is present, else NEON FM.
+/// Either way output must match generic within tolerance.
+void test_sme2_prefer_matches_generic()
+{
+  if (!nam::wavenet::fused::available())
+    return;
+  nam::wavenet::ScopedEnginePrefer scope(nam::wavenet::EnginePrefer::FusedSme2);
+#if defined(NAM_ENABLE_SME2)
+  const bool sme2 = nam::wavenet::fused::sme2_available();
+  const char* tag = sme2 ? "SME2 CM" : "SME2 prefer → NEON FM";
+#else
+  const char* tag = "SME2 prefer → NEON FM (SME2 not built)";
+#endif
+  nam::activations::Activation::enable_fast_tanh();
+  // C=8 A2-like (primary phone workload) + C=16/8 A1 (multi-array CM).
+  {
+    std::vector<int> ks = {6, 6, 6, 6, 15, 6, 6};
+    std::vector<int> dil = {1, 3, 7, 17, 1, 13, 41};
+    nlohmann::json act = {{"type", "LeakyReLU"}, {"negative_slope", 0.01}};
+    auto cfg = build_config({{1, 8, 1, 16, true, true, ks, dil, act}});
+    check_matches_generic(cfg, std::string(tag) + " A2-like C=8", 0xF00D0600u);
+  }
+  check_matches_generic(build_a1_legacy_config(16, 8), std::string(tag) + " A1 16/8", 0xF00D0601u);
+  nam::activations::Activation::disable_fast_tanh();
 }
 
 } // namespace test_fused

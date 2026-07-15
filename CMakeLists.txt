@@ -70,6 +70,13 @@ if(NAM_ENABLE_FUSED)
 	add_compile_definitions(NAM_ENABLE_FUSED)
 endif()
 
+# Optional SME2 dilated-conv kernels for the fused engine (AArch64). Runtime-
+# gated via sysctl FEAT_SME2; safe to enable on M2 hosts (opcodes never run).
+option(NAM_ENABLE_SME2 "Build SME2 fused conv kernels" ON)
+if(NAM_ENABLE_SME2 AND NAM_ENABLE_FUSED)
+	add_compile_definitions(NAM_ENABLE_SME2)
+endif()
+
 add_subdirectory(tools)
 
 #file(MAKE_DIRECTORY build/tools)

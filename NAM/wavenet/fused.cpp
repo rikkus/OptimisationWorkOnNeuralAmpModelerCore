@@ -21,6 +21,11 @@
     #include <arm_neon.h>
   #endif
 
+  #include "engine_prefer.h"
+  #if defined(NAM_ENABLE_SME2)
+    #include "fused_sme2.h"
+  #endif
+
 namespace nam
 {
 namespace wavenet
@@ -356,6 +361,10 @@ ResolvedActivation resolve_activation(const activations::ActivationConfig& confi
 
 /// Apply activation to a contiguous buffer. n is always a multiple of 4
 /// (channels are multiples of 4).
+///
+/// Note: folding this into conv/tail (in-register) was measured on Apple M2
+/// for A2 8-ch / A1 — wall time stayed flat or regressed (register pressure /
+/// narrower tiles slowing the dominant conv). Kept as a separate pass.
 void apply_activation(const ResolvedActivation& act, float* p, int n)
 {
   assert(n % 4 == 0);
@@ -474,6 +483,66 @@ struct Ring
   }
 };
 
+/// Channel-major (planar) ring for the SME2 path: storage is c*stride + f so
+/// each channel's history is contiguous for svmopa loads (no C↔frame transpose).
+struct PlanarRing
+{
+  std::vector<float> data;
+  int channels = 0;
+  int pow2 = 0;
+  int mask = 0;
+  int stride = 0; // = pow2 + mbs; index = c * stride + f
+  int wpos = 0;
+  int mbs = 0;
+
+  void reset(int channels_, int max_lookback, int max_buffer)
+  {
+    channels = channels_;
+    mbs = max_buffer;
+    pow2 = next_pow2(max_lookback + max_buffer);
+    mask = pow2 - 1;
+    stride = pow2 + max_buffer;
+    data.assign(static_cast<size_t>(channels) * static_cast<size_t>(stride), 0.0f);
+    wpos = max_lookback & mask;
+  }
+
+  /// Write n frames from a CM source with src_stride between channels.
+  void write(const float* src_cm, int src_stride, int n)
+  {
+    float* h = data.data();
+    const int first = std::min(n, pow2 - wpos);
+    for (int c = 0; c < channels; ++c)
+    {
+      std::memcpy(h + static_cast<size_t>(c) * stride + wpos, src_cm + static_cast<size_t>(c) * src_stride,
+                  static_cast<size_t>(first) * sizeof(float));
+      if (first < n)
+      {
+        std::memcpy(h + static_cast<size_t>(c) * stride, src_cm + static_cast<size_t>(c) * src_stride + first,
+                    static_cast<size_t>(n - first) * sizeof(float));
+      }
+    }
+    wpos = (wpos + n) & mask;
+  }
+
+  void mirror(int cols)
+  {
+    float* h = data.data();
+    for (int c = 0; c < channels; ++c)
+      std::memcpy(h + static_cast<size_t>(c) * stride + pow2, h + static_cast<size_t>(c) * stride,
+                  static_cast<size_t>(cols) * sizeof(float));
+  }
+
+  /// Pointer to channel 0 of an n-frame read; channel c is at returned + c*stride.
+  const float* tap_ch0(int lookback_frames, int n)
+  {
+    const int base = (wpos - n - lookback_frames) & mask;
+    const int overflow = base + n - pow2;
+    if (overflow > 0)
+      mirror(overflow);
+    return data.data() + base;
+  }
+};
+
 // =============================================================================
 // Register-tiled NEON kernels, templated on Q = channels / 4.
 //
@@ -498,11 +567,14 @@ inline void conv_lane(float32x4_t (&acc)[Q][T], const float32x4_t (&iv)[T], cons
       acc[q][t] = vfmaq_laneq_f32(acc[q][t], w[q], iv[t], LANE);
 }
 
-template <int Q, int T>
+/// Dilated-conv tile. When K > 0 it is the compile-time tap count (unrolled);
+/// when K == 0, num_taps is used at runtime (generic path).
+template <int Q, int T, int K>
 inline void conv_tile(const float* const* tap_src, int num_taps, const float* W, const float* bias,
                       const float* mixin, const float* cond, float* z, int f0)
 {
   constexpr int C = 4 * Q;
+  const int taps = (K > 0) ? K : num_taps;
   float32x4_t acc[Q][T];
   for (int q = 0; q < Q; q++)
   {
@@ -510,7 +582,7 @@ inline void conv_tile(const float* const* tap_src, int num_taps, const float* W,
     for (int t = 0; t < T; t++)
       acc[q][t] = b;
   }
-  for (int k = 0; k < num_taps; k++)
+  for (int k = 0; k < taps; k++)
   {
     const float* src = tap_src[k] + static_cast<size_t>(f0) * C;
     const float* wk = W + static_cast<size_t>(k) * C * C;
@@ -535,16 +607,37 @@ inline void conv_tile(const float* const* tap_src, int num_taps, const float* W,
   }
 }
 
-template <int Q>
-void conv_block(const float* const* tap_src, int num_taps, const float* W, const float* bias, const float* mixin,
-                const float* cond, float* z, int num_frames)
+template <int Q, int K>
+void conv_block_k(const float* const* tap_src, const float* W, const float* bias, const float* mixin,
+                  const float* cond, float* z, int num_frames)
 {
   constexpr int T = (Q <= 4) ? 4 : 2;
   int f = 0;
   for (; f + T <= num_frames; f += T)
-    conv_tile<Q, T>(tap_src, num_taps, W, bias, mixin, cond, z, f);
+    conv_tile<Q, T, K>(tap_src, K, W, bias, mixin, cond, z, f);
   for (; f < num_frames; f++)
-    conv_tile<Q, 1>(tap_src, num_taps, W, bias, mixin, cond, z, f);
+    conv_tile<Q, 1, K>(tap_src, K, W, bias, mixin, cond, z, f);
+}
+
+template <int Q>
+void conv_block(const float* const* tap_src, int num_taps, const float* W, const float* bias, const float* mixin,
+                const float* cond, float* z, int num_frames)
+{
+  // Common A2 / A1 kernel sizes: compile-time tap count so the dilated loop
+  // can fully unroll. Everything else keeps the runtime tap loop.
+  switch (num_taps)
+  {
+    case 3: conv_block_k<Q, 3>(tap_src, W, bias, mixin, cond, z, num_frames); return;
+    case 6: conv_block_k<Q, 6>(tap_src, W, bias, mixin, cond, z, num_frames); return;
+    case 15: conv_block_k<Q, 15>(tap_src, W, bias, mixin, cond, z, num_frames); return;
+    default: break;
+  }
+  constexpr int T = (Q <= 4) ? 4 : 2;
+  int f = 0;
+  for (; f + T <= num_frames; f += T)
+    conv_tile<Q, T, 0>(tap_src, num_taps, W, bias, mixin, cond, z, f);
+  for (; f < num_frames; f++)
+    conv_tile<Q, 1, 0>(tap_src, num_taps, W, bias, mixin, cond, z, f);
 }
 
 /// Post-activation tail: head_sum += a; if layer1x1 active,
@@ -668,6 +761,75 @@ void head_conv_block(const float* const* tap_src, int num_taps, const float* W, 
   }
 }
 
+// =============================================================================
+// Channel-major helpers (SME2 path). Indexing: buf[c * stride + f].
+// =============================================================================
+
+/// Rechannel into CM: out[c*out_stride+f] = sum_j W[j*C+c] * x[...].
+/// When c_in == 1, x is a contiguous time series (cond); else x is CM with c_in channels.
+void rechannel_block_cm(const float* W, const float* x, int c_in, int x_stride, float* out, int out_stride,
+                        int num_frames, int C)
+{
+  for (int c = 0; c < C; ++c)
+  {
+    float* oc = out + static_cast<size_t>(c) * out_stride;
+    for (int f = 0; f < num_frames; ++f)
+      oc[f] = 0.0f;
+  }
+  for (int j = 0; j < c_in; ++j)
+  {
+    const float* xj = (c_in == 1) ? x : (x + static_cast<size_t>(j) * x_stride);
+    const float* wc = W + static_cast<size_t>(j) * C;
+    for (int c = 0; c < C; ++c)
+    {
+      float* oc = out + static_cast<size_t>(c) * out_stride;
+      const float w = wc[c];
+      int f = 0;
+      for (; f + 4 <= num_frames; f += 4)
+      {
+        float32x4_t xv = vld1q_f32(xj + f);
+        float32x4_t ov = vld1q_f32(oc + f);
+        vst1q_f32(oc + f, vfmaq_n_f32(ov, xv, w));
+      }
+      for (; f < num_frames; ++f)
+        oc[f] += w * xj[f];
+    }
+  }
+}
+
+/// Head rechannel CM→CM (or CM→frame-major when out_stride==H for packed head_out).
+/// taps_ch0[k] points at channel 0 of tap k; channel c at + c*tap_stride.
+/// When out_is_cm: out[h*out_stride+f]; else frame-major out[f*H+h] (out_stride unused).
+void head_conv_block_cm(const float* const* taps_ch0, int tap_stride, int num_taps, const float* W, const float* bias,
+                        int H, int C, float* out, int out_stride, bool out_is_cm, int num_frames)
+{
+  for (int f = 0; f < num_frames; ++f)
+  {
+    for (int h = 0; h < H; ++h)
+    {
+      float y = 0.0f;
+      for (int k = 0; k < num_taps; ++k)
+      {
+        const float* w = W + (static_cast<size_t>(k) * H + h) * C;
+        for (int j = 0; j < C; ++j)
+          y += w[j] * taps_ch0[k][j * tap_stride + f];
+      }
+      if (bias != nullptr)
+        y += bias[h];
+      if (out_is_cm)
+        out[static_cast<size_t>(h) * out_stride + f] = y;
+      else
+        out[static_cast<size_t>(f) * H + h] = y;
+    }
+  }
+}
+
+void apply_activation_cm(const ResolvedActivation& act, float* z, int C, int stride, int num_frames)
+{
+  for (int c = 0; c < C; ++c)
+    apply_activation(act, z + static_cast<size_t>(c) * stride, num_frames);
+}
+
 // Per-channel-count dispatch table.
 struct KernelFns
 {
@@ -710,9 +872,28 @@ KernelFns kernel_fns_for_channels(int channels)
 class FusedWaveNet : public DSP
 {
 public:
-  FusedWaveNet(const ShapeSpec& spec, std::vector<float> weights, double expected_sample_rate)
+  FusedWaveNet(const ShapeSpec& spec, std::vector<float> weights, double expected_sample_rate, bool prefer_sme2)
   : DSP(/*in_channels=*/1, /*out_channels=*/spec.arrays.back().head_size, expected_sample_rate)
   {
+#if defined(NAM_ENABLE_SME2)
+    // Channel-major SME2 path only when every array is C∈{8,16} and SME2 is live.
+    _channel_major = prefer_sme2 && sme2_available();
+    if (_channel_major)
+    {
+      for (const auto& as : spec.arrays)
+      {
+        if (as.channels != 8 && as.channels != 16)
+        {
+          _channel_major = false;
+          break;
+        }
+      }
+    }
+#else
+    (void)prefer_sme2;
+    _channel_major = false;
+#endif
+
     for (const auto& as : spec.arrays)
     {
       Array arr;
@@ -722,6 +903,14 @@ public:
       arr.head_kernel_size = as.head_kernel_size;
       arr.head_bias_active = as.head_bias;
       arr.fns = kernel_fns_for_channels(as.channels);
+#if defined(NAM_ENABLE_SME2)
+      if (_channel_major)
+      {
+        if (!try_get_sme2_conv_cm(as.channels, &arr.sme2_conv_cm) || arr.sme2_conv_cm == nullptr)
+          _channel_major = false;
+        try_get_sme2_tail_cm(as.channels, &arr.sme2_tail_cm);
+      }
+#endif
       for (const auto& ls : as.layers)
       {
         Layer layer;
@@ -733,6 +922,16 @@ public:
         arr.layers.push_back(std::move(layer));
       }
       _arrays.push_back(std::move(arr));
+    }
+
+    // If CM setup failed mid-way, clear SME2 hooks so process() uses NEON FM.
+    if (!_channel_major)
+    {
+      for (auto& arr : _arrays)
+      {
+        arr.sme2_conv_cm = nullptr;
+        arr.sme2_tail_cm = nullptr;
+      }
     }
 
     // The residual output of the very last layer feeds nothing (the generic
@@ -757,119 +956,44 @@ public:
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override
   {
-    if (num_frames > GetMaxBufferSize())
-      SetMaxBufferSize(num_frames);
-    const int N = num_frames;
-
-    // Condition buffer (float copy of the input).
-    float* cond = _cond.data();
-    const NAM_SAMPLE* in0 = input[0];
-    for (int f = 0; f < N; f++)
-      cond[f] = static_cast<float>(in0[f]);
-
-    float* lin = _lin_a.data();
-    float* alt = _lin_b.data();
-    const float* prev_head_out = nullptr;
-    int prev_channels = 0;
-
-    const float* tap_src[kMaxTaps];
-
-    for (auto& arr : _arrays)
+    if (_channel_major)
     {
-      const int C = arr.channels;
-
-      // Rechannel into the layer input buffer.
-      if (prev_head_out == nullptr)
-      {
-        arr.fns.rechannel(arr.rechannel_w.data(), cond, 1, lin, N);
-      }
-      else
-      {
-        arr.fns.rechannel(arr.rechannel_w.data(), lin, prev_channels, alt, N);
-        std::swap(lin, alt);
-      }
-
-      // Head accumulator: zero for the first array, copy of the previous
-      // array's head output after (its head_size == this array's channels).
-      if (prev_head_out == nullptr)
-        std::memset(_head_sum.data(), 0, static_cast<size_t>(C) * N * sizeof(float));
-      else
-        std::memcpy(_head_sum.data(), prev_head_out, static_cast<size_t>(C) * N * sizeof(float));
-
-      for (auto& layer : arr.layers)
-      {
-        const int K = layer.kernel_size;
-        if (layer.max_lookback > 0)
-        {
-          layer.ring.write(lin, N);
-          for (int k = 0; k < K; k++)
-            tap_src[k] = layer.ring.tap((K - 1 - k) * layer.dilation, N);
-        }
-        else
-        {
-          tap_src[0] = lin; // K == 1: reads only the current block
-        }
-        arr.fns.conv(tap_src, K, layer.conv_w.data(), layer.conv_b.data(), layer.mixin_w.data(), cond, _z.data(), N);
-        apply_activation(layer.act, _z.data(), C * N);
-        arr.fns.tail(_z.data(), layer.l1x1_w.data(), layer.l1x1_b.data(),
-                     layer.has_l1x1 && !layer.skip_l1x1_output, _head_sum.data(), lin, N);
-      }
-
-      // Head rechannel conv over the accumulated head signal.
-      const int Kh = arr.head_kernel_size;
-      if (Kh > 1)
-      {
-        arr.head_ring.write(_head_sum.data(), N);
-        for (int k = 0; k < Kh; k++)
-          tap_src[k] = arr.head_ring.tap(Kh - 1 - k, N);
-      }
-      else
-      {
-        tap_src[0] = _head_sum.data();
-      }
-      head_conv_block(tap_src, Kh, arr.head_w.data(), arr.head_bias_active ? arr.head_b.data() : nullptr,
-                      arr.head_size, C, arr.head_out.data(), N);
-
-      prev_head_out = arr.head_out.data();
-      prev_channels = C;
+      process_cm(input, output, num_frames);
+      return;
     }
-
-    // Output: head_scale * last head output.
-    const int out_channels = NumOutputChannels();
-    const float scale = _head_scale;
-    const float* ho = _arrays.back().head_out.data();
-    if (out_channels == 1)
-    {
-      NAM_SAMPLE* out0 = output[0];
-      for (int f = 0; f < N; f++)
-        out0[f] = static_cast<NAM_SAMPLE>(scale * ho[f]);
-    }
-    else
-    {
-      for (int ch = 0; ch < out_channels; ch++)
-      {
-        NAM_SAMPLE* oc = output[ch];
-        for (int f = 0; f < N; f++)
-          oc[f] = static_cast<NAM_SAMPLE>(scale * ho[static_cast<size_t>(f) * out_channels + ch]);
-      }
-    }
+    process_fm(input, output, num_frames);
   }
 
 protected:
   void SetMaxBufferSize(int maxBufferSize) override
   {
     DSP::SetMaxBufferSize(maxBufferSize);
+    _buf_stride = maxBufferSize;
     int max_channels = 0;
+    int max_head = 0;
     for (auto& arr : _arrays)
     {
       max_channels = std::max(max_channels, arr.channels);
+      max_head = std::max(max_head, arr.head_size);
       for (auto& layer : arr.layers)
       {
         if (layer.max_lookback > 0)
-          layer.ring.reset(arr.channels, layer.max_lookback, maxBufferSize);
+        {
+          if (_channel_major)
+            layer.planar_ring.reset(arr.channels, layer.max_lookback, maxBufferSize);
+          else
+            layer.ring.reset(arr.channels, layer.max_lookback, maxBufferSize);
+        }
       }
       if (arr.head_kernel_size > 1)
-        arr.head_ring.reset(arr.channels, arr.head_kernel_size - 1, maxBufferSize);
+      {
+        if (_channel_major)
+          arr.head_planar_ring.reset(arr.channels, arr.head_kernel_size - 1, maxBufferSize);
+        else
+          arr.head_ring.reset(arr.channels, arr.head_kernel_size - 1, maxBufferSize);
+      }
+      // head_out: CM when feeding a subsequent array (head_size == next channels);
+      // always sized head_size * maxBuffer (same storage for FM [f*H+h] or CM [h*stride+f]).
       arr.head_out.assign(static_cast<size_t>(arr.head_size) * maxBufferSize, 0.0f);
     }
     const size_t buf = static_cast<size_t>(max_channels) * maxBufferSize;
@@ -878,12 +1002,17 @@ protected:
     _lin_b.assign(buf, 0.0f);
     _z.assign(buf, 0.0f);
     _head_sum.assign(buf, 0.0f);
+    (void)max_head;
   }
 
   int GetPrewarmSamples() override { return _prewarm_samples; }
 
 private:
   static constexpr int kMaxTaps = kMaxKernelSize;
+
+  using Sme2ConvCmFn = void (*)(const float* const*, int, int, const float*, const float*, const float*, const float*,
+                                float*, int, int);
+  using Sme2TailCmFn = void (*)(const float*, int, const float*, const float*, bool, float*, int, float*, int, int);
 
   struct Layer
   {
@@ -904,6 +1033,7 @@ private:
     std::vector<float> l1x1_w;
     std::vector<float> l1x1_b;
     Ring ring;
+    PlanarRing planar_ring;
   };
 
   struct Array
@@ -914,6 +1044,8 @@ private:
     int head_kernel_size = 1;
     bool head_bias_active = false;
     KernelFns fns;
+    Sme2ConvCmFn sme2_conv_cm = nullptr;
+    Sme2TailCmFn sme2_tail_cm = nullptr;
     // Rechannel (c_in -> C), column-major, no bias.
     std::vector<float> rechannel_w;
     std::vector<Layer> layers;
@@ -921,8 +1053,250 @@ private:
     std::vector<float> head_w;
     std::vector<float> head_b;
     Ring head_ring;
+    PlanarRing head_planar_ring;
     std::vector<float> head_out;
   };
+
+  void process_fm(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames)
+  {
+    if (num_frames > GetMaxBufferSize())
+      SetMaxBufferSize(num_frames);
+    const int N = num_frames;
+
+    float* cond = _cond.data();
+    const NAM_SAMPLE* in0 = input[0];
+    for (int f = 0; f < N; f++)
+      cond[f] = static_cast<float>(in0[f]);
+
+    float* lin = _lin_a.data();
+    float* alt = _lin_b.data();
+    const float* prev_head_out = nullptr;
+    int prev_channels = 0;
+
+    const float* tap_src[kMaxTaps];
+
+    for (auto& arr : _arrays)
+    {
+      const int C = arr.channels;
+
+      if (prev_head_out == nullptr)
+      {
+        arr.fns.rechannel(arr.rechannel_w.data(), cond, 1, lin, N);
+      }
+      else
+      {
+        arr.fns.rechannel(arr.rechannel_w.data(), lin, prev_channels, alt, N);
+        std::swap(lin, alt);
+      }
+
+      if (prev_head_out == nullptr)
+        std::memset(_head_sum.data(), 0, static_cast<size_t>(C) * N * sizeof(float));
+      else
+        std::memcpy(_head_sum.data(), prev_head_out, static_cast<size_t>(C) * N * sizeof(float));
+
+      for (auto& layer : arr.layers)
+      {
+        const int K = layer.kernel_size;
+        if (layer.max_lookback > 0)
+        {
+          layer.ring.write(lin, N);
+          for (int k = 0; k < K; k++)
+            tap_src[k] = layer.ring.tap((K - 1 - k) * layer.dilation, N);
+        }
+        else
+        {
+          tap_src[0] = lin;
+        }
+        arr.fns.conv(tap_src, K, layer.conv_w.data(), layer.conv_b.data(), layer.mixin_w.data(), cond, _z.data(), N);
+        apply_activation(layer.act, _z.data(), C * N);
+        arr.fns.tail(_z.data(), layer.l1x1_w.data(), layer.l1x1_b.data(),
+                     layer.has_l1x1 && !layer.skip_l1x1_output, _head_sum.data(), lin, N);
+      }
+
+      const int Kh = arr.head_kernel_size;
+      if (Kh > 1)
+      {
+        arr.head_ring.write(_head_sum.data(), N);
+        for (int k = 0; k < Kh; k++)
+          tap_src[k] = arr.head_ring.tap(Kh - 1 - k, N);
+      }
+      else
+      {
+        tap_src[0] = _head_sum.data();
+      }
+      head_conv_block(tap_src, Kh, arr.head_w.data(), arr.head_bias_active ? arr.head_b.data() : nullptr,
+                      arr.head_size, C, arr.head_out.data(), N);
+
+      prev_head_out = arr.head_out.data();
+      prev_channels = C;
+    }
+
+    write_output(output, num_frames, /*head_is_cm=*/false);
+  }
+
+  void process_cm(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames)
+  {
+    if (num_frames > GetMaxBufferSize())
+      SetMaxBufferSize(num_frames);
+    const int N = num_frames;
+    const int S = _buf_stride;
+
+    float* cond = _cond.data();
+    const NAM_SAMPLE* in0 = input[0];
+    for (int f = 0; f < N; f++)
+      cond[f] = static_cast<float>(in0[f]);
+
+    float* lin = _lin_a.data();
+    float* alt = _lin_b.data();
+    const float* prev_head_out = nullptr;
+    int prev_channels = 0;
+    int prev_head_size = 0;
+
+    const float* taps_ch0[kMaxTaps];
+
+    for (auto& arr : _arrays)
+    {
+      const int C = arr.channels;
+
+      if (prev_head_out == nullptr)
+      {
+        rechannel_block_cm(arr.rechannel_w.data(), cond, 1, /*x_stride*/ 0, lin, S, N, C);
+      }
+      else
+      {
+        // Residual of previous array is still in `lin` (CM, prev_channels).
+        rechannel_block_cm(arr.rechannel_w.data(), lin, prev_channels, S, alt, S, N, C);
+        std::swap(lin, alt);
+      }
+
+      if (prev_head_out == nullptr)
+      {
+        for (int c = 0; c < C; ++c)
+          std::memset(_head_sum.data() + static_cast<size_t>(c) * S, 0, static_cast<size_t>(N) * sizeof(float));
+      }
+      else
+      {
+        // Previous head_out is CM with stride S, head_size == this array's C.
+        for (int c = 0; c < C; ++c)
+          std::memcpy(_head_sum.data() + static_cast<size_t>(c) * S,
+                      prev_head_out + static_cast<size_t>(c) * S, static_cast<size_t>(N) * sizeof(float));
+      }
+      (void)prev_head_size;
+
+      for (auto& layer : arr.layers)
+      {
+        const int K = layer.kernel_size;
+        int tap_stride = S;
+        if (layer.max_lookback > 0)
+        {
+          layer.planar_ring.write(lin, S, N);
+          tap_stride = layer.planar_ring.stride;
+          for (int k = 0; k < K; k++)
+            taps_ch0[k] = layer.planar_ring.tap_ch0((K - 1 - k) * layer.dilation, N);
+        }
+        else
+        {
+          taps_ch0[0] = lin;
+        }
+        arr.sme2_conv_cm(taps_ch0, tap_stride, K, layer.conv_w.data(), layer.conv_b.data(), layer.mixin_w.data(),
+                         cond, _z.data(), S, N);
+        apply_activation_cm(layer.act, _z.data(), C, S, N);
+        const bool do_l1x1 = layer.has_l1x1 && !layer.skip_l1x1_output;
+        if (arr.sme2_tail_cm != nullptr)
+        {
+          arr.sme2_tail_cm(_z.data(), S, layer.l1x1_w.data(), layer.l1x1_b.data(), do_l1x1, _head_sum.data(), S, lin,
+                           S, N);
+        }
+        else
+        {
+          // Scalar/NEON-ish fallback (should not hit when SME2 conv is set).
+          for (int f = 0; f < N; ++f)
+          {
+            for (int i = 0; i < C; ++i)
+              _head_sum[static_cast<size_t>(i) * S + f] += _z[static_cast<size_t>(i) * S + f];
+            if (!do_l1x1)
+              continue;
+            for (int i = 0; i < C; ++i)
+            {
+              float acc = layer.l1x1_b[i];
+              for (int j = 0; j < C; ++j)
+                acc += layer.l1x1_w[static_cast<size_t>(j) * C + i] * _z[static_cast<size_t>(j) * S + f];
+              lin[static_cast<size_t>(i) * S + f] += acc;
+            }
+          }
+        }
+      }
+
+      const int Kh = arr.head_kernel_size;
+      int head_tap_stride = S;
+      if (Kh > 1)
+      {
+        arr.head_planar_ring.write(_head_sum.data(), S, N);
+        head_tap_stride = arr.head_planar_ring.stride;
+        for (int k = 0; k < Kh; k++)
+          taps_ch0[k] = arr.head_planar_ring.tap_ch0(Kh - 1 - k, N);
+      }
+      else
+      {
+        taps_ch0[0] = _head_sum.data();
+      }
+      // Intermediate heads stay CM (feed next array / final multi-ch). Final
+      // mono head_size==1 also works as CM with one row.
+      head_conv_block_cm(taps_ch0, head_tap_stride, Kh, arr.head_w.data(),
+                         arr.head_bias_active ? arr.head_b.data() : nullptr, arr.head_size, C, arr.head_out.data(), S,
+                         /*out_is_cm=*/true, N);
+
+      prev_head_out = arr.head_out.data();
+      prev_channels = C;
+      prev_head_size = arr.head_size;
+    }
+
+    write_output(output, num_frames, /*head_is_cm=*/true);
+  }
+
+  void write_output(NAM_SAMPLE** output, int num_frames, bool head_is_cm)
+  {
+    const int N = num_frames;
+    const int out_channels = NumOutputChannels();
+    const float scale = _head_scale;
+    const float* ho = _arrays.back().head_out.data();
+    const int H = _arrays.back().head_size;
+    const int S = _buf_stride;
+    if (out_channels == 1)
+    {
+      NAM_SAMPLE* out0 = output[0];
+      if (head_is_cm)
+      {
+        for (int f = 0; f < N; f++)
+          out0[f] = static_cast<NAM_SAMPLE>(scale * ho[f]); // H==1, stride S but only row 0 used at [f]
+      }
+      else
+      {
+        for (int f = 0; f < N; f++)
+          out0[f] = static_cast<NAM_SAMPLE>(scale * ho[f]);
+      }
+    }
+    else if (head_is_cm)
+    {
+      for (int ch = 0; ch < out_channels; ch++)
+      {
+        NAM_SAMPLE* oc = output[ch];
+        const float* row = ho + static_cast<size_t>(ch) * S;
+        for (int f = 0; f < N; f++)
+          oc[f] = static_cast<NAM_SAMPLE>(scale * row[f]);
+      }
+    }
+    else
+    {
+      for (int ch = 0; ch < out_channels; ch++)
+      {
+        NAM_SAMPLE* oc = output[ch];
+        for (int f = 0; f < N; f++)
+          oc[f] = static_cast<NAM_SAMPLE>(scale * ho[static_cast<size_t>(f) * out_channels + ch]);
+      }
+    }
+    (void)H;
+  }
 
   /// Consumes weights in exactly the order the generic WaveNet does:
   /// per array: rechannel; per layer: conv (+bias), mixin, layer1x1 (+bias);
@@ -1008,8 +1382,11 @@ private:
   std::vector<Array> _arrays;
   float _head_scale = 1.0f;
   int _prewarm_samples = 0;
+  bool _channel_major = false;
+  int _buf_stride = 0;
 
   // Working buffers (sized in SetMaxBufferSize; no allocation in process()).
+  // FM: [f*C+c]. CM: [c*_buf_stride+f].
   std::vector<float> _cond;
   std::vector<float> _lin_a;
   std::vector<float> _lin_b;
@@ -1031,11 +1408,12 @@ namespace
 struct FusedConfig : public ModelConfig
 {
   ShapeSpec spec;
+  bool prefer_sme2 = false;
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
   #if defined(NAM_FUSED_KERNELS)
-    return std::make_unique<FusedWaveNet>(spec, std::move(weights), sampleRate);
+    return std::make_unique<FusedWaveNet>(spec, std::move(weights), sampleRate, prefer_sme2);
   #else
     (void)weights;
     (void)sampleRate;
@@ -1068,6 +1446,7 @@ std::unique_ptr<ModelConfig> create_fused_config(const nlohmann::json& config, d
   auto out = std::make_unique<FusedConfig>();
   if (!available() || !parse_spec(config, &out->spec))
     throw std::runtime_error("create_fused_config: config does not match a fused-engine shape");
+  out->prefer_sme2 = (get_engine_prefer() == EnginePrefer::FusedSme2);
   return out;
 }
 

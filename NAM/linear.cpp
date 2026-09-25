@@ -35,11 +35,19 @@ struct LinearFFTDispatchEntry
 // 32-frame callbacks its transform callback is slower than direct convolution's
 // flat profile until well past 1024 taps; measured with NAMBench's
 // nam_ir_benchmark on an Apple M2 and a Cortex-A76.
-constexpr std::array<LinearFFTDispatchEntry, 4> _LINEAR_FFT_DISPATCH{{
-  {1024, nam::LinearImplementation::Direct, {256, 256}},
-  {2048, nam::LinearImplementation::FFT, {256, 256}},
-  {8192, nam::LinearImplementation::FFT, {512, 512}},
-  {std::numeric_limits<int>::max(), nam::LinearImplementation::FFT, {1024, 1024}},
+//
+// Past a second of impulse response, uniform partitions cost too many
+// multiplies per sample, so a tail tier of larger partitions takes over at
+// twice its partition size. Its transforms are split and spread like its
+// multiplies, so its size moves the mean, not the worst callback: 8192 and
+// 16384 were chosen with tools/bench_linear on a Cortex-A76.
+constexpr std::array<LinearFFTDispatchEntry, 6> _LINEAR_FFT_DISPATCH{{
+  {1024, nam::LinearImplementation::Direct, {256, 256, 0}},
+  {2048, nam::LinearImplementation::FFT, {256, 256, 0}},
+  {8192, nam::LinearImplementation::FFT, {512, 512, 0}},
+  {48000, nam::LinearImplementation::FFT, {1024, 1024, 0}},
+  {240000, nam::LinearImplementation::FFT, {1024, 1024, 8192}},
+  {std::numeric_limits<int>::max(), nam::LinearImplementation::FFT, {1024, 1024, 16384}},
 }};
 
 // Direct-head history holds this many maximum-size callbacks beyond the head,
@@ -149,6 +157,266 @@ struct nam::LinearFFTState
   // path, then partition, then bin. pending_done is how far this block has got.
   int pending_units = 0;
   int pending_done = 0;
+
+  // The tail tier: partitions of tail.block_size (T) taps from 2T on. Its
+  // blocks arrive T / block_size times less often than the uniform ones and
+  // each of its transforms covers that many more taps, so a long impulse
+  // response costs far fewer multiplies per sample.
+  //
+  // A tail block's result is first needed T samples after the block completes,
+  // and all of its work is spread across that gap: not only the multiplies but
+  // the transforms too. A 2T-point transform in one callback would be the
+  // large, rare callback this design exists to avoid, so each one is done as
+  // M = 2T / L transforms of L = 2 * block_size points, the uniform tier's own
+  // size, plus a combining pass (Cooley-Tukey with the L-point transforms as
+  // the inner step). The job is a fixed sequence of small steps, and each
+  // callback does its share by estimated cost, so no callback does more than
+  // one L-point transform beyond its share of the arithmetic. The sequence and
+  // the arithmetic in each step do not depend on how the input is split into
+  // callbacks, so neither does the output.
+  struct TailInputState
+  {
+    // The block being collected, and the last complete one.
+    std::vector<float> collecting;
+    std::vector<float> ready;
+    // The last num_partitions blocks' spectra, as a ring.
+    std::vector<std::vector<Complex>> spectra;
+    // [sub][bin]: the L-point transforms of the block's M interleaved phases.
+    std::vector<std::vector<Complex>> sub_spectra;
+  };
+  struct TailOutputState
+  {
+    std::vector<Complex> accumulator;
+    // [sub][bin]: the inverse's M phases, before their L-point transforms.
+    std::vector<std::vector<Complex>> sub_spectra;
+    // Tail output still to be played, indexed by sample count modulo its size.
+    std::vector<float> ring;
+  };
+  struct Tail
+  {
+    Eigen::FFT<float> fft;
+    int block_size = 0; // T
+    int fft_size = 0; // N = 2T
+    int num_bins = 0; // T + 1
+    int num_partitions = 0;
+    int sub_size = 0; // L
+    int num_subs = 0; // M = N / L
+    int sub_bins = 0; // L / 2 + 1
+    // twiddle[k] = exp(-2 pi i k / N)
+    std::vector<Complex> twiddle;
+    // [kernel][partition][bin]
+    std::vector<std::vector<std::vector<Complex>>> kernel_spectra;
+    std::vector<TailInputState> inputs;
+    std::vector<TailOutputState> outputs;
+    std::vector<float> sub_time;
+    int collect_pos = 0;
+    int ring_size = 0;
+    int ring_pos = 0;
+
+    // The job for the last complete block. Steps run in this order, each
+    // indexed by a cursor within its stage:
+    //   0 forward phase transforms   (input, sub)          one L-point transform each
+    //   1 forward combine            (input, bin)          num_subs multiplies each
+    //   2 multiplies                 (path, partition, bin) one each
+    //   3 inverse split              (output, sub, bin)    num_subs multiplies each
+    //   4 inverse phase transforms   (output, sub)         one L-point transform each
+    bool job_active = false;
+    int stage = 0;
+    int cursor = 0;
+    long long remaining_cost = 0;
+    int job_clock = 0; // samples since the block completed
+    int job_output_pos = 0; // ring index where its output starts
+    int spectrum_write_index = 0;
+    long long transform_cost = 0;
+  };
+  Tail tail;
+  bool has_tail_tier = false;
+
+  int tail_stage_count(const int stage) const
+  {
+    switch (stage)
+    {
+      case 0: return (int)tail.inputs.size() * tail.num_subs;
+      case 1: return (int)tail.inputs.size() * tail.num_bins;
+      case 2: return num_paths * tail.num_partitions * tail.num_bins;
+      case 3: return (int)tail.outputs.size() * tail.num_subs * tail.sub_bins;
+      case 4: return (int)tail.outputs.size() * tail.num_subs;
+    }
+    return 0;
+  }
+
+  long long tail_step_cost(const int stage) const
+  {
+    return stage == 0 || stage == 4 ? tail.transform_cost : stage == 2 ? 1 : tail.num_subs;
+  }
+
+  long long tail_job_cost() const
+  {
+    long long cost = 0;
+    for (int stage = 0; stage < 5; ++stage)
+      cost += (long long)tail_stage_count(stage) * tail_step_cost(stage);
+    return cost;
+  }
+
+  // X[k] of phase `sub`'s L-point spectrum, for any k: the stored half and its
+  // conjugate mirror.
+  static Complex half_bin(const std::vector<Complex>& spectrum, const int size, int k)
+  {
+    k %= size;
+    return k <= size / 2 ? spectrum[k] : std::conj(spectrum[size - k]);
+  }
+
+  void tail_step(const int stage, const int index)
+  {
+    const int M = tail.num_subs;
+    const int N = tail.fft_size;
+    const int L = tail.sub_size;
+    switch (stage)
+    {
+      case 0:
+      {
+        // Phase `sub` of the zero-padded block: x[M * n + sub].
+        auto& input = tail.inputs[index / M];
+        const int sub = index % M;
+        for (int n = 0; n < L; ++n)
+        {
+          const int at = M * n + sub;
+          tail.sub_time[n] = at < tail.block_size ? input.ready[at] : 0.0f;
+        }
+        tail.fft.fwd(input.sub_spectra[sub].data(), tail.sub_time.data(), L);
+        break;
+      }
+      case 1:
+      {
+        auto& input = tail.inputs[index / tail.num_bins];
+        const int k = index % tail.num_bins;
+        Complex sum = half_bin(input.sub_spectra[0], L, k);
+        for (int sub = 1; sub < M; ++sub)
+          sum += tail.twiddle[(int)(((long long)sub * k) % N)] * half_bin(input.sub_spectra[sub], L, k);
+        input.spectra[tail.spectrum_write_index][k] = sum;
+        break;
+      }
+      case 3:
+      {
+        auto& output = tail.outputs[index / (M * tail.sub_bins)];
+        const int within = index % (M * tail.sub_bins);
+        const int sub = within / tail.sub_bins;
+        const int k = within % tail.sub_bins;
+        Complex sum{};
+        for (int q = 0; q < M; ++q)
+        {
+          const int bin = k + L * q;
+          const Complex x = bin <= tail.block_size ? output.accumulator[bin] : std::conj(output.accumulator[N - bin]);
+          sum += x * std::conj(tail.twiddle[(int)(((long long)bin * sub) % N)]);
+        }
+        output.sub_spectra[sub][k] = sum;
+        break;
+      }
+      case 4:
+      {
+        auto& output = tail.outputs[index / M];
+        const int sub = index % M;
+        tail.fft.inv(tail.sub_time.data(), output.sub_spectra[sub].data(), L);
+        // The L-point inverse divides by L; the whole transform divides by N.
+        const float scale = 1.0f / (float)M;
+        for (int n = 0; n < L; ++n)
+        {
+          const int at = M * n + sub;
+          // Two T-long pieces convolve to 2T - 1 samples; the last is wrap-around.
+          if (at == N - 1)
+            continue;
+          int pos = tail.job_output_pos + at;
+          if (pos >= tail.ring_size)
+            pos -= tail.ring_size;
+          output.ring[pos] += tail.sub_time[n] * scale;
+        }
+        break;
+      }
+    }
+  }
+
+  void tail_multiply_add(const int path, const int partition, const int bin_begin, const int bin_end)
+  {
+    int input_index = tail.spectrum_write_index - partition;
+    if (input_index < 0)
+      input_index += tail.num_partitions;
+    const Complex* x = tail.inputs[path_input[path]].spectra[input_index].data();
+    const Complex* h = tail.kernel_spectra[path_kernel[path]][partition].data();
+    Complex* accumulator = tail.outputs[path_output[path]].accumulator.data();
+    for (int bin = bin_begin; bin < bin_end; ++bin)
+      accumulator[bin] += x[bin] * h[bin];
+  }
+
+  // Up to `budget` of the job's estimated cost, in order. Always makes
+  // progress if there is any work left.
+  void tail_work(long long budget)
+  {
+    while (tail.job_active && budget > 0)
+    {
+      const int count = tail_stage_count(tail.stage);
+      if (tail.cursor >= count)
+      {
+        if (++tail.stage == 5)
+        {
+          tail.job_active = false;
+          if (++tail.spectrum_write_index == tail.num_partitions)
+            tail.spectrum_write_index = 0;
+        }
+        tail.cursor = 0;
+        continue;
+      }
+      if (tail.stage == 2)
+      {
+        const int units_per_path = tail.num_partitions * tail.num_bins;
+        const int path = tail.cursor / units_per_path;
+        const int within = tail.cursor - path * units_per_path;
+        const int partition = within / tail.num_bins;
+        const int bin = within - partition * tail.num_bins;
+        const int bin_end = (int)std::min<long long>(tail.num_bins, bin + budget);
+        tail_multiply_add(path, partition, bin, bin_end);
+        tail.cursor += bin_end - bin;
+        budget -= bin_end - bin;
+        tail.remaining_cost -= bin_end - bin;
+      }
+      else
+      {
+        tail_step(tail.stage, tail.cursor++);
+        const long long cost = tail_step_cost(tail.stage);
+        budget -= cost;
+        tail.remaining_cost -= cost;
+      }
+    }
+  }
+
+  // One input sample, already in every input channel's history at `index`,
+  // has been played. The tail's output for it was read before it arrived.
+  void tail_advance(const size_t index)
+  {
+    for (size_t ch = 0; ch < tail.inputs.size(); ++ch)
+      tail.inputs[ch].collecting[tail.collect_pos] = inputs[ch].history[index];
+    if (tail.job_active)
+      ++tail.job_clock;
+    if (++tail.collect_pos == tail.block_size)
+    {
+      // The previous block's job is due now; with regular callbacks there is
+      // nothing left of it.
+      tail_work(std::numeric_limits<long long>::max());
+      for (auto& input : tail.inputs)
+        input.collecting.swap(input.ready);
+      tail.collect_pos = 0;
+      for (auto& output : tail.outputs)
+        std::fill(output.accumulator.begin(), output.accumulator.end(), Complex{});
+      tail.job_active = true;
+      tail.stage = 0;
+      tail.cursor = 0;
+      tail.remaining_cost = tail_job_cost();
+      tail.job_clock = 0;
+      // The block started T - 1 samples ago; its output starts 2T after that.
+      tail.job_output_pos = (tail.ring_pos + 1 + tail.block_size) % tail.ring_size;
+    }
+    if (++tail.ring_pos == tail.ring_size)
+      tail.ring_pos = 0;
+  }
 
   // accumulator += input spectrum * kernel spectrum, for one path and one
   // partition over [bin_begin, bin_end), pairing the partition with the input
@@ -341,9 +609,14 @@ void nam::Linear::_configure_fft_state()
   // conjugates into the upper half, which would then be multiplied for nothing.
   state.fft.SetFlag(Eigen::FFT<float>::HalfSpectrum);
   state.direct_taps = std::min(this->_receptive_field, plan.direct_taps);
+  // A tail tier takes over at 2 * its partition size, and only earns its
+  // keep when there are several of its partitions behind that.
+  const int tail_size = plan.tail_partition_size;
+  state.has_tail_tier = tail_size > 0 && this->_receptive_field > 2 * tail_size;
+  assert(!state.has_tail_tier || (tail_size % state.block_size == 0 && tail_size >= 2 * state.block_size));
+  const int uniform_end = state.has_tail_tier ? 2 * tail_size : this->_receptive_field;
   state.num_partitions =
-    this->_receptive_field > state.direct_taps ? _ceil_div(this->_receptive_field - state.direct_taps, state.block_size)
-                                               : 0;
+    uniform_end > state.direct_taps ? _ceil_div(uniform_end - state.direct_taps, state.block_size) : 0;
 
   state.num_paths = std::max(in_channels, out_channels);
   state.path_input.resize(state.num_paths);
@@ -383,7 +656,7 @@ void nam::Linear::_configure_fft_state()
     {
       std::fill(kernel_time.begin(), kernel_time.end(), 0.0f);
       const int start = state.direct_taps + partition * state.block_size;
-      const int partition_size = std::min(state.block_size, this->_receptive_field - start);
+      const int partition_size = std::min(state.block_size, uniform_end - start);
       std::copy_n(this->_impulse_response[k].begin() + start, partition_size, kernel_time.begin());
       state.fft.fwd(spectra[partition].data(), kernel_time.data(), state.fft_size);
     }
@@ -407,6 +680,73 @@ void nam::Linear::_configure_fft_state()
     output.ifft_previous.assign(state.fft_size, 0.0f);
   }
   state.transform_input.assign(state.fft_size, 0.0f);
+
+  if (state.has_tail_tier)
+  {
+    auto& tail = state.tail;
+    tail.block_size = tail_size;
+    tail.fft_size = 2 * tail_size;
+    tail.num_bins = tail_size + 1;
+    tail.sub_size = state.fft_size;
+    tail.num_subs = tail.fft_size / tail.sub_size;
+    tail.sub_bins = tail.sub_size / 2 + 1;
+    tail.fft.SetFlag(Eigen::FFT<float>::HalfSpectrum);
+    tail.num_partitions = _ceil_div(this->_receptive_field - uniform_end, tail_size);
+    if ((long long)state.num_paths * tail.num_partitions * tail.num_bins > std::numeric_limits<int>::max())
+      throw std::length_error("Linear impulse response is too large for the FFT path");
+    // An L-point real transform, in multiply-equivalents: about (L / 2) log2 L.
+    int log2_sub = 0;
+    while ((1 << log2_sub) < tail.sub_size)
+      ++log2_sub;
+    tail.transform_cost = (long long)(tail.sub_size / 2) * log2_sub;
+    tail.twiddle.resize(tail.fft_size);
+    const double pi = 3.14159265358979323846;
+    for (int k = 0; k < tail.fft_size; ++k)
+    {
+      const double angle = -2.0 * pi * k / tail.fft_size;
+      tail.twiddle[k] = LinearFFTState::Complex((float)std::cos(angle), (float)std::sin(angle));
+    }
+    // Kernel spectra are computed off the audio thread, whole.
+    Eigen::FFT<float> whole;
+    whole.SetFlag(Eigen::FFT<float>::HalfSpectrum);
+    tail.kernel_spectra.resize(kernels);
+    std::vector<float> tail_time(tail.fft_size, 0.0f);
+    for (int k = 0; k < kernels; ++k)
+    {
+      auto& spectra = tail.kernel_spectra[k];
+      spectra.assign(tail.num_partitions, std::vector<LinearFFTState::Complex>(tail.num_bins));
+      for (int partition = 0; partition < tail.num_partitions; ++partition)
+      {
+        std::fill(tail_time.begin(), tail_time.end(), 0.0f);
+        const int start = uniform_end + partition * tail_size;
+        const int partition_size = std::min(tail_size, this->_receptive_field - start);
+        std::copy_n(this->_impulse_response[k].begin() + start, partition_size, tail_time.begin());
+        whole.fwd(spectra[partition].data(), tail_time.data(), tail.fft_size);
+      }
+    }
+    tail.inputs.resize(in_channels);
+    for (auto& input : tail.inputs)
+    {
+      input.collecting.assign(tail_size, 0.0f);
+      input.ready.assign(tail_size, 0.0f);
+      input.spectra.assign(
+        tail.num_partitions, std::vector<LinearFFTState::Complex>(tail.num_bins, LinearFFTState::Complex{}));
+      input.sub_spectra.assign(tail.num_subs, std::vector<LinearFFTState::Complex>(tail.sub_bins));
+    }
+    // Output starts 2T after a block's first sample and lasts 2T - 1.
+    tail.ring_size = 4 * tail_size;
+    tail.outputs.resize(out_channels);
+    for (auto& output : tail.outputs)
+    {
+      output.accumulator.assign(tail.num_bins, LinearFFTState::Complex{});
+      output.sub_spectra.assign(tail.num_subs, std::vector<LinearFFTState::Complex>(tail.sub_bins));
+      output.ring.assign(tail.ring_size, 0.0f);
+    }
+    tail.sub_time.assign(tail.sub_size, 0.0f);
+    std::vector<LinearFFTState::Complex> warm_spectrum(tail.sub_bins);
+    tail.fft.fwd(warm_spectrum.data(), tail.sub_time.data(), tail.sub_size);
+    tail.fft.inv(tail.sub_time.data(), warm_spectrum.data(), tail.sub_size);
+  }
 
   // Create the FFT plans outside the audio callback.
   if (state.num_partitions > 0)
@@ -488,6 +828,12 @@ void nam::Linear::_process_fft(NAM_SAMPLE** input, NAM_SAMPLE** output, const in
         const auto& tail = state.outputs[ch];
         value += tail.ifft_previous[state.block_size + state.input_pos] + tail.ifft_current[state.input_pos];
       }
+      if (state.has_tail_tier)
+      {
+        float& pending = state.tail.outputs[ch].ring[state.tail.ring_pos];
+        value += pending;
+        pending = 0.0f;
+      }
       output[ch][i] = value;
     }
     for (int path = 0; path < state.num_paths; ++path)
@@ -502,6 +848,8 @@ void nam::Linear::_process_fft(NAM_SAMPLE** input, NAM_SAMPLE** output, const in
       state.transform(i);
       transformed = true;
     }
+    if (state.has_tail_tier)
+      state.tail_advance(state.inputs.front().history_index + i);
   }
 
   for (auto& channel : state.inputs)
@@ -518,6 +866,16 @@ void nam::Linear::_process_fft(NAM_SAMPLE** input, NAM_SAMPLE** output, const in
     const int callbacks_left = (state.block_size - state.input_pos + num_frames - 1) / num_frames;
     const int remaining = state.pending_units - state.pending_done;
     state.do_pending((remaining + callbacks_left - 1) / callbacks_left);
+  }
+
+  // The tail's job likewise: what is left, shared among the callbacks still to
+  // come before the next tail block completes, this one included.
+  auto& tail = state.tail;
+  if (state.has_tail_tier && tail.job_active)
+  {
+    const int samples_left = std::max(1, tail.block_size - tail.job_clock);
+    const long long callbacks_left = (samples_left + num_frames - 1) / num_frames;
+    state.tail_work((tail.remaining_cost + callbacks_left - 1) / callbacks_left);
   }
 }
 
@@ -551,7 +909,9 @@ nam::LinearFFTPlan nam::linear::select_fft_plan(const int receptive_field)
 {
   for (const auto& entry : _LINEAR_FFT_DISPATCH)
     if (receptive_field <= entry.max_taps)
+    {
       return entry.plan;
+    }
   throw std::runtime_error("No Linear FFT dispatch entry for receptive field");
 }
 

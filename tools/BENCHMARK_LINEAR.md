@@ -29,7 +29,14 @@ the inverse transform land in the callback where a block completes.
 | up to 1,024 | direct | | |
 | up to 2,048 | FFT | 256 | 256 |
 | up to 8,192 | FFT | 512 | 512 |
-| more | FFT | 1,024 | 1,024 |
+| up to 48,000 | FFT | 1,024 | 1,024 |
+| up to 240,000 | FFT | 1,024 | 1,024, then 8,192 from 16,384 taps |
+| more | FFT | 1,024 | 1,024, then 16,384 from 32,768 taps |
+
+Past a second of impulse response, uniform partitions would cost too many multiplies per sample, so a tail tier of
+larger partitions takes over at twice its partition size. A tail block's result is first needed one tail block after it
+completes, and all its work is spread across that gap. That includes its transforms: each is done as several transforms
+of the uniform tier's size plus a combining pass, so no callback runs a large transform.
 
 The table was chosen on the 99th-percentile callback rather than the mean, with
 [NAMBench](https://github.com/rikkus/NAMBench)'s `nam_ir_benchmark` on an Apple M2 and a Raspberry Pi 500 (Cortex-A76)
@@ -41,24 +48,21 @@ at 16- to 256-sample callbacks:
 - A 256-tap partition up to 2,048 taps and 512 up to 8,192 keep the transform callback short while leaving few enough
   partitions that their spread multiplies stay cheap.
 
-These are `bench_linear` results, FFT forced, 32-sample callbacks, 10 seconds each, on a Raspberry Pi 500 pinned to one
-core at 2.4 GHz, with the previous tiered plan for comparison:
+These are `bench_linear` results, FFT forced, 5 seconds each, on a Raspberry Pi 500 pinned to one core at 2.4 GHz.
+"Uniform" is this plan without its tail tier, for comparison:
 
-| Taps | Tiered mean (us) | Tiered p99 (us) | Tiered max (us) | Uniform mean (us) | Uniform p99 (us) | Uniform max (us) | Overruns (tiered / uniform) |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 4.78 | 17.65 | 17.93 | 2.71 | 10.13 | 10.22 | 0 / 0 |
-| 2,048 | 6.95 | 30.02 | 30.30 | 3.00 | 10.20 | 10.28 | 0 / 0 |
-| 4,096 | 9.12 | 52.76 | 53.17 | 4.18 | 22.02 | 22.33 | 0 / 0 |
-| 8,192 | 11.43 | 111.41 | 114.19 | 4.74 | 22.04 | 22.54 | 0 / 0 |
-| 48,000 | 16.60 | 111.35 | 209.89 | 9.15 | 44.69 | 45.20 | 0 / 0 |
-| 240,000 | 22.53 | 220.07 | 554.24 | 26.82 | 47.11 | 50.69 | 0 / 0 |
-| 1,200,000 | 41.25 | 250.02 | 1,901.67 | 117.46 | 148.00 | 170.20 | 29 / 0 |
-| 2,880,000 | 73.98 | 285.28 | 4,451.88 | 266.15 | 319.87 | 360.22 | 29 / 0 |
+| Taps | Callback | Tiered mean / p99 / max (us) | Uniform mean / p99 / max (us) | This plan mean / p99 / max (us) |
+|---:|---:|---|---|---|
+| 240,000 | 32 | 22.53 / 220.07 / 554.24 | 25.74 / 46.63 / 50.20 | 13.30 / 51.70 / 74.63 |
+| 1,200,000 | 32 | 41.25 / 250.02 / 1,901.67 | 118.05 / 145.94 / 165.19 | 20.23 / 60.30 / 84.22 |
+| 2,880,000 | 16 | | 156.86 / 190.78 / 248.83 | 15.30 / 56.11 / 97.00 |
+| 2,880,000 | 32 | 73.98 / 285.28 / 4,451.88 | 295.66 / 367.61 / 457.45 | 27.52 / 64.00 / 88.70 |
+| 2,880,000 | 256 | | 2,348.98 / 3,303.18 / 3,379.68 | 211.22 / 370.96 / 390.61 |
 
-Up to a second of impulse response the uniform plan is cheaper on average and in its worst callback. Beyond that its
-worst callback stays bounded, where the tiered plan's largest transforms overran the deadline, but its mean grows with
-the number of partitions: 2.8 times the tiered plan's at 1,200,000 taps and 3.6 times at 2,880,000. Multi-second
-filters would want larger partitions behind the first ones, with the same spreading.
+The tiered figures are the previous plan's, measured earlier over 10 seconds with a declared maximum block of 512.
+Most of its worst callback at these lengths is not a transform: the input buffer copies the whole impulse response's
+worth of history back to its start every 32 maximum-size blocks. The FFT path no longer uses that buffer; it keeps only
+the direct head's history.
 
 On Apple silicon, run `bench_linear` with nothing else busy: it does not ask for a high-priority thread, so macOS may
 schedule it on an efficiency core, which roughly doubles every figure in a run.

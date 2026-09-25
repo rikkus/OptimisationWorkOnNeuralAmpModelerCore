@@ -170,6 +170,45 @@ void test_fft_dispatch_table()
   assert(nam::linear::select_fft_plan(8192).max_partition_size == 512);
   assert(nam::linear::select_fft_plan(8193).max_partition_size == 1024);
   assert(nam::linear::select_fft_plan(2880000).max_partition_size == 1024);
+  // A tail tier only past a second of impulse response.
+  assert(nam::linear::select_fft_plan(48000).tail_partition_size == 0);
+  assert(nam::linear::select_fft_plan(48001).tail_partition_size == 8192);
+  assert(nam::linear::select_fft_plan(240000).tail_partition_size == 8192);
+  assert(nam::linear::select_fft_plan(240001).tail_partition_size == 16384);
+  assert(nam::linear::select_fft_plan(2880000).tail_partition_size == 16384);
+}
+
+// The tail tier, past 48000 taps, splits and spreads its transforms across the
+// samples between its blocks. Impulses at a block boundary and away from one,
+// in callbacks of several sizes including ones longer than a tail block, must
+// each reproduce the impulse response, and two of them must add.
+void test_fft_tail_tier_impulse_response()
+{
+  for (const int taps : {60000, 250000})
+  {
+    const auto weights = make_weights(taps, false);
+    const int first = 0, second = 20000 + 12345;
+    const int frames = second + taps + 100;
+    std::vector<NAM_SAMPLE> input(frames, 0.0);
+    input[first] = 1.0;
+    input[second] = -0.5;
+    for (const std::vector<int>& pattern : std::vector<std::vector<int>>{{16}, {37}, {256}, {20000}, {1, 300, 7}})
+    {
+      nam::Linear model(1, 1, taps, false, weights, 48000.0, nam::LinearImplementation::FFT);
+      const auto output = process_model(model, input, pattern);
+      double max_abs_error = 0.0;
+      for (int i = 0; i < frames; ++i)
+      {
+        double expected = 0.0;
+        if (i - first < taps)
+          expected += weights[i - first];
+        if (i >= second && i - second < taps)
+          expected -= 0.5 * weights[i - second];
+        max_abs_error = std::max(max_abs_error, std::abs((double)output[i] - expected));
+      }
+      assert(max_abs_error < 5.0e-5);
+    }
+  }
 }
 
 // The FFT path's output must not depend on how the input is cut into callbacks:
@@ -180,7 +219,7 @@ void test_fft_dispatch_table()
 // result of doing it all at once.
 void test_fft_output_independent_of_callback_size()
 {
-  std::vector<std::vector<int>> patterns{{1}, {23}, {32}, {48}, {512}, {1024}, {1, 64, 7, 512, 33}};
+  std::vector<std::vector<int>> patterns{{1}, {23}, {32}, {48}, {512}, {1024}, {20000}, {1, 64, 7, 512, 33}};
   std::vector<int> random;
   uint32_t x = 0x5EED;
   for (int i = 0; i < 200; i++)
@@ -193,7 +232,7 @@ void test_fft_output_independent_of_callback_size()
   patterns.push_back(random);
 
   for (const auto shape : {std::pair<int, int>{1, 1}, {1, 2}, {2, 1}})
-    for (const int taps : {1000, 2049, 4096, 8192})
+    for (const int taps : {1000, 2049, 4096, 8192, 60000})
     {
       const int inputs = shape.first, outputs = shape.second;
       const int kernels = inputs == outputs ? 1 : std::max(inputs, outputs);

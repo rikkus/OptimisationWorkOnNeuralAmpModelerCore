@@ -7,6 +7,12 @@ namespace nam
 
 struct LinearFFTState;
 
+/// \brief How the FFT path splits an impulse response.
+///
+/// The first direct_taps taps are convolved directly, which is what keeps the
+/// latency at zero. The rest is cut into partitions of max_partition_size taps,
+/// convolved by FFT. Partitioning is uniform, and the head is one partition
+/// long, so the two sizes are equal.
 struct LinearFFTPlan
 {
   int direct_taps;
@@ -18,7 +24,7 @@ enum class LinearImplementation
 {
   Auto, ///< Choose direct or FFT convolution from the impulse-response length.
   Direct, ///< Legacy per-sample direct convolution.
-  FFT ///< Zero-latency partitioned FFT convolution.
+  FFT ///< Zero-latency, uniformly partitioned FFT convolution.
 };
 
 /// \brief Basic linear model
@@ -91,10 +97,6 @@ private:
   void _configure_fft_state();
   void _process_direct(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames);
   void _process_fft(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames);
-  void _advance_fft_job(const int tier, const int channel);
-  void _advance_fft_jobs(const int channel);
-  void _start_fft_block(const int tier, const int channel, const long long block_start);
-  void _finish_fft_block(const int tier, const int channel);
 };
 
 namespace linear

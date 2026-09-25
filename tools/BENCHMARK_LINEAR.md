@@ -18,35 +18,50 @@ through the entire requested filter—including a one-minute filter—and compar
 
 ## Dispatch tuning
 
-The dispatch table was tuned on an Apple M1 at 48 kHz using the same `-O3` optimization level as the Release plugin.
-The main constraint was the 666.67 microsecond deadline of a 32-sample callback. Candidate plans varied direct-head
-sizes from 64 through 256 samples and maximum FFT partitions from 1,024 through 32,768 samples.
+The FFT path partitions uniformly. The first partition's worth of taps is convolved directly, which keeps the latency
+at zero, and every partition behind it is the same size, so every transform is the same size and none of them is ever
+the large one. Partitions after the first multiply the spectra of blocks that have already arrived, so that work is
+spread across the callbacks that run no transform: only the forward transform, the first partition's multiplies and
+the inverse transform land in the callback where a block completes.
 
-The selected FFT plans produced these representative 10-second results (the default dispatcher uses direct
-convolution for the 1,024-tap case):
+| Taps | Implementation | Direct head | Partition |
+|---:|---|---:|---:|
+| up to 1,024 | direct | | |
+| up to 2,048 | FFT | 256 | 256 |
+| up to 8,192 | FFT | 512 | 512 |
+| more | FFT | 1,024 | 1,024 |
 
-| Taps | Direct head | Maximum partition | Mean (us) | p99 (us) | Max (us) | Overruns |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 128 | 256 | 2.37 | 10.62 | 55.67 | 0 |
-| 2,048 | 128 | 512 | 2.90 | 14.54 | 63.38 | 0 |
-| 4,096 | 128 | 1,024 | 3.65 | 23.79 | 58.33 | 0 |
-| 8,192 | 128 | 2,048 | 4.63 | 49.12 | 81.79 | 0 |
-| 48,000 | 64 | 4,096 | 6.45 | 48.83 | 123.42 | 0 |
-| 240,000 | 64 | 8,192 | 8.21 | 91.12 | 218.33 | 0 |
-| 1,200,000 | 64 | 8,192 | 14.41 | 99.79 | 297.58 | 0 |
-| 2,880,000 | 64 | 8,192 | 24.22 | 112.00 | 324.62 | 0 |
+The table was chosen on the 99th-percentile callback rather than the mean, with
+[NAMBench](https://github.com/rikkus/NAMBench)'s `nam_ir_benchmark` on an Apple M2 and a Raspberry Pi 500 (Cortex-A76)
+at 16- to 256-sample callbacks:
 
-The old 1,024-sample uniform implementation measured about 2.7--3.1 ms at p99 for the 1,208,121-tap atmospheric
-model and overran 32- and 64-sample callback deadlines. The non-uniform plan reduces that periodic burst by more than
-an order of magnitude.
+- Direct convolution through 1,024 taps, as before. Forced to FFT, the uniform plan has the lower mean from 513 taps,
+  but at 16- and 32-sample callbacks its transform callback costs more than direct convolution's flat profile until
+  well past 1,024 taps.
+- A 256-tap partition up to 2,048 taps and 512 up to 8,192 keep the transform callback short while leaving few enough
+  partitions that their spread multiplies stay cheap.
 
-The table favors bounded callback time over the absolute minimum mean:
+These are `bench_linear` results, FFT forced, 32-sample callbacks, 10 seconds each, on a Raspberry Pi 500 pinned to one
+core at 2.4 GHz, with the previous tiered plan for comparison:
 
-- A 64-sample direct head had lower p99 times for long filters; a 128-sample head reduced overhead for 2K--8K filters.
-- A 16,384-sample maximum partition slightly reduced mean time for multi-second filters but roughly doubled p99 and
-  produced deadline outliers. A 4,096 maximum kept transforms smaller but nearly doubled one-minute steady-state cost.
-- Direct convolution through 1,024 taps had a flatter callback profile than FFT convolution at essentially the same
-  mean cost, so `Auto` selects it for that range.
+| Taps | Tiered mean (us) | Tiered p99 (us) | Tiered max (us) | Uniform mean (us) | Uniform p99 (us) | Uniform max (us) | Overruns (tiered / uniform) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 4.78 | 17.65 | 17.93 | 2.71 | 10.13 | 10.22 | 0 / 0 |
+| 2,048 | 6.95 | 30.02 | 30.30 | 3.00 | 10.20 | 10.28 | 0 / 0 |
+| 4,096 | 9.12 | 52.76 | 53.17 | 4.18 | 22.02 | 22.33 | 0 / 0 |
+| 8,192 | 11.43 | 111.41 | 114.19 | 4.74 | 22.04 | 22.54 | 0 / 0 |
+| 48,000 | 16.60 | 111.35 | 209.89 | 9.15 | 44.69 | 45.20 | 0 / 0 |
+| 240,000 | 22.53 | 220.07 | 554.24 | 26.82 | 47.11 | 50.69 | 0 / 0 |
+| 1,200,000 | 41.25 | 250.02 | 1,901.67 | 117.46 | 148.00 | 170.20 | 29 / 0 |
+| 2,880,000 | 73.98 | 285.28 | 4,451.88 | 266.15 | 319.87 | 360.22 | 29 / 0 |
+
+Up to a second of impulse response the uniform plan is cheaper on average and in its worst callback. Beyond that its
+worst callback stays bounded, where the tiered plan's largest transforms overran the deadline, but its mean grows with
+the number of partitions: 2.8 times the tiered plan's at 1,200,000 taps and 3.6 times at 2,880,000. Multi-second
+filters would want larger partitions behind the first ones, with the same spreading.
+
+On Apple silicon, run `bench_linear` with nothing else busy: it does not ask for a high-priority thread, so macOS may
+schedule it on an efficiency core, which roughly doubles every figure in a run.
 
 These numbers are hardware-specific. When changing the FFT backend, data layout, or dispatch table, rerun warm and
 cold-cache tests on every supported architecture and optimize for the worst callback distribution, not only mean CPU.

@@ -1,0 +1,15 @@
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/CMakeFiles/edit_cache.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/CMakeFiles/rebuild_cache.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/tools.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/loadmodel.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/benchmodel.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/bench_linear.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/render.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/benchmodel_bufsize.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/bench_a2_fast.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/bench_a2_planar.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/run_tests_a2_kernels.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/run_tests.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/bench_oversized.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/edit_cache.dir
+/Users/rik/code.local/nam/NeuralAmpModelerCore-planar/build-oversized-tip/tools/CMakeFiles/rebuild_cache.dir

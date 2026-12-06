@@ -1,0 +1,43 @@
+file(REMOVE_RECURSE
+  "CMakeFiles/run_tests.dir/__/NAM/activations.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/activations.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/container.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/container.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/conv1d.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/conv1d.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/convnet.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/convnet.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/dsp.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/dsp.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/get_dsp.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/get_dsp.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/linear.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/linear.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/lstm.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/lstm.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/nam_file.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/nam_file.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/ring_buffer.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/ring_buffer.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/sequential.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/sequential.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/util.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/util.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/wav.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/wav.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/wavenet/model.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/wavenet/model.cpp.o.d"
+  "CMakeFiles/run_tests.dir/__/NAM/wavenet/slimmable.cpp.o"
+  "CMakeFiles/run_tests.dir/__/NAM/wavenet/slimmable.cpp.o.d"
+  "CMakeFiles/run_tests.dir/run_tests.cpp.o"
+  "CMakeFiles/run_tests.dir/run_tests.cpp.o.d"
+  "CMakeFiles/run_tests.dir/test/allocation_tracking.cpp.o"
+  "CMakeFiles/run_tests.dir/test/allocation_tracking.cpp.o.d"
+  "run_tests"
+  "run_tests.pdb"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang CXX)
+  include(CMakeFiles/run_tests.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()

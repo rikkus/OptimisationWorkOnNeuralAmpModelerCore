@@ -1,0 +1,8 @@
+{
+	"InstallScripts" : 
+	[
+		"/Users/rik/code.local/nam/OptimisationWorkOnNeuralAmpModelerCore/build_fused/cmake_install.cmake",
+		"/Users/rik/code.local/nam/OptimisationWorkOnNeuralAmpModelerCore/build_fused/tools/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

@@ -1,0 +1,41 @@
+file(REMOVE_RECURSE
+  "CMakeFiles/render.dir/__/Dependencies/AudioDSPTools/dsp/wav.cpp.o"
+  "CMakeFiles/render.dir/__/Dependencies/AudioDSPTools/dsp/wav.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/activations.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/activations.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/container.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/container.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/conv1d.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/conv1d.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/convnet.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/convnet.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/dsp.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/dsp.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/get_dsp.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/get_dsp.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/linear.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/linear.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/lstm.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/lstm.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/ring_buffer.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/ring_buffer.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/util.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/util.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/wavenet/a2_fast.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/wavenet/a2_fast.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/wavenet/fused.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/wavenet/fused.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/wavenet/model.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/wavenet/model.cpp.o.d"
+  "CMakeFiles/render.dir/__/NAM/wavenet/slimmable.cpp.o"
+  "CMakeFiles/render.dir/__/NAM/wavenet/slimmable.cpp.o.d"
+  "CMakeFiles/render.dir/render.cpp.o"
+  "CMakeFiles/render.dir/render.cpp.o.d"
+  "render"
+  "render.pdb"
+)
+
+# Per-language clean rules from dependency scanning.
+foreach(lang CXX)
+  include(CMakeFiles/render.dir/cmake_clean_${lang}.cmake OPTIONAL)
+endforeach()
